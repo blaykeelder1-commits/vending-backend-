@@ -7,6 +7,7 @@ const rankingService = require('../services/rankingService');
 const logger = require('../utils/logger');
 const { DEFAULT_TIER, machineLimitFor } = require('../config/plans');
 const { RULES, suggestReorder } = require('../config/rules');
+const { recomputePerformance } = require('../services/performanceService');
 
 const router = express.Router();
 
@@ -1032,6 +1033,8 @@ router.put('/machines/:machineId/inventory/:id', async (req, res) => {
       return updateResult.rows[0];
     });
 
+    // Counts drive selling/slow (see services/performanceService.js)
+    await recomputePerformance(vendorId).catch((e) => logger.error('recomputePerformance failed', { error: e.message }));
     res.json({
       success: true,
       message: 'Inventory updated successfully',
@@ -1222,6 +1225,8 @@ router.post('/machines/:machineId/visit-restock', async (req, res) => {
     // Update last visit timestamp
     updateLastVisit(machineId);
 
+    // Counts drive selling/slow (see services/performanceService.js)
+    await recomputePerformance(vendorId).catch((e) => logger.error('recomputePerformance failed', { error: e.message }));
     res.json({
       success: true,
       data: {
@@ -1627,11 +1632,28 @@ router.get('/performance-comparison', async (req, res) => {
  */
 router.get('/top-products', async (req, res) => {
   try {
+    // Only meaningful once several operators are counting sales.
+    const MIN_OPERATORS = 3;
+    const ops = await query(
+      `SELECT COUNT(DISTINCT vm.vendor_id)::int AS n
+       FROM machine_products mp JOIN vending_machines vm ON vm.id = mp.machine_id
+       WHERE mp.is_performing IS NOT NULL AND mp.is_deleted IS NOT TRUE AND vm.is_deleted IS NOT TRUE`
+    );
+    const operators = ops.rows[0]?.n || 0;
+    if (operators < MIN_OPERATORS) {
+      return res.json({
+        success: true,
+        data: { topProducts: [], count: 0, lastUpdated: null, fromCache: false,
+          enoughOperators: false, operators, minOperators: MIN_OPERATORS },
+      });
+    }
+
     const result = await rankingService.getTopProducts(50);
 
     res.json({
       success: true,
       data: {
+        enoughOperators: true,
         topProducts: result.products,
         count: result.products.length,
         lastUpdated: result.lastUpdated,
@@ -2187,6 +2209,58 @@ router.get('/poll-summary', async (req, res) => {
 // SHOPPING LIST (Performance-Based)
 // ========================================
 
+// Buy List: what to buy, from counted sales (never from Good/Bad taps).
+// sold = units counted as sold in the last `windowDays`; suggested = suggestReorder();
+// toBuy = suggested minus what is already in the warehouse.
+async function buildBuyList(vendorId, windowDays) {
+  const result = await query(
+    `WITH sales AS (
+       SELECT t.product_id, SUM(ABS(t.quantity))::int AS sold
+       FROM inventory_transactions t
+       WHERE t.vendor_id = $1 AND t.transaction_type = 'sold_from_machine'
+         AND t.created_at >= NOW() - make_interval(days => $2::int)
+       GROUP BY t.product_id
+     ),
+     field AS (
+       SELECT mp.product_id,
+              COUNT(DISTINCT mp.machine_id)::int AS machines_stocked,
+              COUNT(DISTINCT mp.machine_id) FILTER (WHERE mp.is_performing = true)::int AS machines_selling
+       FROM machine_products mp JOIN vending_machines vm ON vm.id = mp.machine_id
+       WHERE vm.vendor_id = $1 AND mp.is_deleted IS NOT TRUE AND vm.is_deleted IS NOT TRUE
+       GROUP BY mp.product_id
+     )
+     SELECT p.id, p.product_name, p.category, s.sold,
+            COALESCE(f.machines_stocked, 0) AS machines_stocked,
+            COALESCE(f.machines_selling, 0) AS machines_selling,
+            COALESCE(vi.quantity_on_hand, 0)::int AS in_warehouse
+     FROM sales s
+     JOIN products p ON p.id = s.product_id AND p.vendor_id = $1 AND p.is_deleted IS NOT TRUE
+     LEFT JOIN field f ON f.product_id = p.id
+     LEFT JOIN vendor_inventory vi ON vi.product_id = p.id AND vi.vendor_id = $1
+     WHERE s.sold > 0`,
+    [vendorId, windowDays]
+  );
+  return result.rows
+    .map((r) => {
+      const suggested = suggestReorder({
+        soldInWindow: r.sold * (RULES.reorder.salesWindowDays / windowDays),
+        machinesStocked: r.machines_stocked,
+        machinesPerforming: r.machines_selling,
+        fallback: 0,
+      });
+      return {
+        product_name: r.product_name,
+        category: r.category,
+        sold: r.sold,
+        machine_count: r.machines_stocked,
+        in_warehouse: r.in_warehouse,
+        suggested,
+        to_buy: Math.max(0, suggested - r.in_warehouse),
+      };
+    })
+    .sort((a, b) => b.to_buy - a.to_buy || b.sold - a.sold);
+}
+
 /**
  * GET /api/vendor/shopping-list
  * Products performing well across all machines, based on vendor performance marks.
@@ -2197,46 +2271,8 @@ router.get('/shopping-list', async (req, res) => {
   try {
     const vendorId = req.user.id;
 
-    const sl = RULES.shoppingList;
-    const windowDays = Math.min(Math.max(parseInt(req.query.window, 10) || sl.windowDays, 1), sl.maxWindowDays);
-    const minApproval = Math.min(Math.max(parseInt(req.query.minApproval, 10) || sl.minApprovalPct, 0), 100);
-
-    const result = await query(
-      `WITH reset AS (
-         SELECT perf_reset_at FROM users WHERE id = $1
-       )
-       SELECT
-         p.product_name,
-         p.category,
-         COUNT(*) FILTER (WHERE ppl.is_performing = true) as total_yes,
-         COUNT(*) FILTER (WHERE ppl.is_performing = false) as total_no,
-         COUNT(*) as total_marks,
-         COUNT(DISTINCT mp.machine_id) as machine_count,
-         ROUND(
-           COUNT(*) FILTER (WHERE ppl.is_performing = true) * 100.0 / NULLIF(COUNT(*), 0)
-         ) as approval_rate
-       FROM product_performance_log ppl
-       JOIN machine_products mp ON ppl.machine_product_id = mp.id
-       JOIN products p ON mp.product_id = p.id
-       JOIN vending_machines vm ON mp.machine_id = vm.id
-       CROSS JOIN reset
-       WHERE vm.vendor_id = $1
-         AND (mp.is_deleted = false OR mp.is_deleted IS NULL)
-         AND (vm.is_deleted = false OR vm.is_deleted IS NULL)
-         AND ppl.created_at > NOW() - ($2::int * INTERVAL '1 day')
-         AND (reset.perf_reset_at IS NULL OR ppl.created_at > reset.perf_reset_at)
-       GROUP BY p.id, p.product_name, p.category
-       HAVING COUNT(*) >= 5
-          AND COUNT(*) FILTER (WHERE ppl.is_performing = true) >= 1
-          AND ROUND(
-                COUNT(*) FILTER (WHERE ppl.is_performing = true) * 100.0 / NULLIF(COUNT(*), 0)
-              ) >= $3
-       ORDER BY ROUND(
-                  COUNT(*) FILTER (WHERE ppl.is_performing = true) * 100.0 / NULLIF(COUNT(*), 0)
-                ) DESC,
-                COUNT(*) FILTER (WHERE ppl.is_performing = true) DESC`,
-      [vendorId, windowDays, minApproval]
-    );
+    const windowDays = Math.min(Math.max(parseInt(req.query.window, 10) || RULES.reorder.salesWindowDays, 1), RULES.shoppingList.maxWindowDays);
+    const result = { rows: await buildBuyList(vendorId, windowDays) };
 
     res.json({
       success: true,
@@ -2244,7 +2280,6 @@ router.get('/shopping-list', async (req, res) => {
         products: result.rows,
         count: result.rows.length,
         windowDays,
-        minApproval,
       },
     });
   } catch (error) {
@@ -2378,50 +2413,13 @@ router.post('/shopping-list/email', async (req, res) => {
       });
     }
 
-    const sl = RULES.shoppingList;
-    const windowDays = Math.min(Math.max(parseInt(req.query.window, 10) || sl.windowDays, 1), sl.maxWindowDays);
-    const minApproval = Math.min(Math.max(parseInt(req.query.minApproval, 10) || sl.minApprovalPct, 0), 100);
-
-    const listResult = await query(
-      `WITH reset AS (
-         SELECT perf_reset_at FROM users WHERE id = $1
-       )
-       SELECT
-         p.product_name,
-         p.category,
-         COUNT(*) FILTER (WHERE ppl.is_performing = true) as total_yes,
-         COUNT(*) FILTER (WHERE ppl.is_performing = false) as total_no,
-         COUNT(DISTINCT mp.machine_id) as machine_count,
-         ROUND(
-           COUNT(*) FILTER (WHERE ppl.is_performing = true) * 100.0 / NULLIF(COUNT(*), 0)
-         ) as approval_rate
-       FROM product_performance_log ppl
-       JOIN machine_products mp ON ppl.machine_product_id = mp.id
-       JOIN products p ON mp.product_id = p.id
-       JOIN vending_machines vm ON mp.machine_id = vm.id
-       CROSS JOIN reset
-       WHERE vm.vendor_id = $1
-         AND (mp.is_deleted = false OR mp.is_deleted IS NULL)
-         AND (vm.is_deleted = false OR vm.is_deleted IS NULL)
-         AND ppl.created_at > NOW() - ($2::int * INTERVAL '1 day')
-         AND (reset.perf_reset_at IS NULL OR ppl.created_at > reset.perf_reset_at)
-       GROUP BY p.id, p.product_name, p.category
-       HAVING COUNT(*) >= 5
-          AND COUNT(*) FILTER (WHERE ppl.is_performing = true) >= 1
-          AND ROUND(
-                COUNT(*) FILTER (WHERE ppl.is_performing = true) * 100.0 / NULLIF(COUNT(*), 0)
-              ) >= $3
-       ORDER BY ROUND(
-                  COUNT(*) FILTER (WHERE ppl.is_performing = true) * 100.0 / NULLIF(COUNT(*), 0)
-                ) DESC,
-                COUNT(*) FILTER (WHERE ppl.is_performing = true) DESC`,
-      [vendorId, windowDays, minApproval]
-    );
+    const windowDays = Math.min(Math.max(parseInt(req.query.window, 10) || RULES.reorder.salesWindowDays, 1), RULES.shoppingList.maxWindowDays);
+    const listResult = { rows: await buildBuyList(vendorId, windowDays) };
 
     if (listResult.rows.length === 0) {
       return res.status(400).json({
         success: false,
-        message: 'No products on the shopping list yet — keep marking products to build one',
+        message: 'Nothing to buy yet — enter “how many left?” when you restock and IDDI will build the list',
       });
     }
 

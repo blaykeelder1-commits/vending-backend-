@@ -155,7 +155,7 @@ const templates = {
     `,
   }),
 
-  // Onboarding Day 10 - Show estimated impact and referral program
+  // Onboarding Day 10 - nudge the restock-count habit
   onboardingDay10: (userName, stats) => ({
     subject: 'How IDDI is working for you',
     html: `
@@ -176,19 +176,14 @@ const templates = {
       <body>
         <div class="container">
           <div class="header">
-            <h2 style="margin: 0;">Your IDDI Impact</h2>
+            <h2 style="margin: 0;">Get more out of IDDI</h2>
           </div>
           <div class="content">
-            <p>Hi ${userName},</p>
-            <p>Based on operators like you, IDDI helps reduce spoilage by 25% and increase sales by 18%. That could mean an extra $${stats && stats.estimatedMonthlySavings ? stats.estimatedMonthlySavings : '50-150'} per month across your machines.</p>
+            <p>Hi ${userName},<            <p>The one habit that makes IDDI work: at each restock, enter <strong>how many are left</strong> before you refill. IDDI turns those counts into your Scorecard, Buy List and Swaps.</p></p>
 
             <center>
               <a href="${FRONTEND_URL}/vendor/dashboard" class="button">View Your Dashboard</a>
             </center>
-
-            <div class="highlight">
-              <strong>Know another operator?</strong> Share your referral link and you both get a free month.
-            </div>
 
             <p>Happy vending,<br>The IDDI Team</p>
           </div>
@@ -771,7 +766,7 @@ const templates = {
 
   shoppingList: (userName, data) => {
     const products = Array.isArray(data.products) ? data.products : [];
-    const windowDays = data.windowDays || 90;
+    const windowDays = data.windowDays || 30;
     const date = new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
     const rows = products.map((p, i) => `
       <tr>
@@ -781,19 +776,18 @@ const templates = {
           ${p.category ? `<div style="font-size: 12px; color: #6B7280; margin-top: 2px;">${p.category}</div>` : ''}
         </td>
         <td style="padding: 10px 12px; border-bottom: 1px solid #E5E7EB; text-align: right; white-space: nowrap;">
-          <span style="font-weight: 700; color: #10B981;">${p.total_yes} good</span>
-          <span style="color: #6B7280; font-size: 12px;"> / ${p.total_no} bad</span>
-          <div style="font-size: 12px; color: #6B7280; margin-top: 2px;">${p.approval_rate}% approval • ${p.machine_count} machine${Number(p.machine_count) === 1 ? '' : 's'}</div>
+          <span style="font-weight: 700; color: #10B981;">Buy ${p.to_buy}</span>
+          <div style="font-size: 12px; color: #6B7280; margin-top: 2px;">${p.sold} sold • ${p.in_warehouse} on hand</div>
         </td>
       </tr>
     `).join('');
 
     const plainLines = products.map((p, i) =>
-      `${i + 1}. ${p.product_name} — ${p.total_yes} good / ${p.total_no} bad (${p.approval_rate}%), ${p.machine_count} machine${Number(p.machine_count) === 1 ? '' : 's'}`
+      `${i + 1}. ${p.product_name} — buy ${p.to_buy} (${p.sold} sold, ${p.in_warehouse} on hand)`
     ).join('\n');
 
     return {
-      subject: `Your IDDI Shopping List — ${date} (${products.length} item${products.length === 1 ? '' : 's'})`,
+      subject: `Your IDDI Buy List — ${date} (${products.length} item${products.length === 1 ? '' : 's'})`,
       html: `
       <!DOCTYPE html>
       <html>
@@ -804,19 +798,19 @@ const templates = {
       <body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; line-height: 1.6; color: #333; background: #F9FAFB; margin: 0; padding: 20px;">
         <div style="max-width: 640px; margin: 0 auto;">
           <div style="background: linear-gradient(135deg, #4F46E5 0%, #7C3AED 100%); color: white; padding: 24px; border-radius: 8px 8px 0 0;">
-            <h2 style="margin: 0 0 4px;">IDDI Shopping List</h2>
-            <p style="margin: 0; opacity: 0.9; font-size: 14px;">${date} • based on performance over the last ${windowDays} days</p>
+            <h2 style="margin: 0 0 4px;">IDDI Buy List</h2>
+            <p style="margin: 0; opacity: 0.9; font-size: 14px;">${date} • based on what sold in the last ${windowDays} days</p>
           </div>
           <div style="background: #fff; padding: 24px; border: 1px solid #E5E7EB; border-top: none;">
             <p style="margin: 0 0 16px;">Hi ${userName},</p>
-            <p style="margin: 0 0 16px;">Here are the products performing well enough to restock — sorted by approval rate:</p>
+            <p style="margin: 0 0 16px;">What to buy next, from what you counted as sold:</p>
             <table style="width: 100%; border-collapse: collapse; margin: 8px 0 20px;">
               ${rows || '<tr><td style="padding: 16px; color: #6B7280;">No qualifying products yet.</td></tr>'}
             </table>
             <p style="margin: 16px 0 0; font-size: 13px; color: #6B7280;">Plain text (easy to copy into notes):</p>
             <pre style="background: #F3F4F6; padding: 12px; border-radius: 6px; font-size: 12px; white-space: pre-wrap; color: #111; margin: 8px 0 0;">${plainLines || 'No qualifying products yet.'}</pre>
             <div style="margin-top: 24px; text-align: center;">
-              <a href="${FRONTEND_URL}/vendor/poll-summary" style="display: inline-block; background: #4F46E5; color: white; padding: 12px 24px; text-decoration: none; border-radius: 6px;">Open Shopping List in IDDI</a>
+              <a href="${FRONTEND_URL}/vendor/poll-summary" style="display: inline-block; background: #4F46E5; color: white; padding: 12px 24px; text-decoration: none; border-radius: 6px;">Open Buy List in IDDI</a>
             </div>
           </div>
           <div style="text-align: center; padding: 16px; color: #6B7280; font-size: 13px;">IDDI • Smarter vending, fewer guesses</div>

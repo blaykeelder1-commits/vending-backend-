@@ -21,7 +21,10 @@ function buildSellThroughRows(rows) {
   return rows.map((r) => {
     const weekly = Array.from({ length: WEEKS }, (_, i) => Number(r[`w${i}`]) || 0);
     const sold = weekly.reduce((a, b) => a + b, 0);
-    const capacity = r.full_capacity == null ? null : Number(r.full_capacity);
+    const setCapacity = r.full_capacity == null ? null : Number(r.full_capacity);
+    const inMachines = Number(r.in_machines) || 0;
+    // No capacity set: once sales are counted, fall back to sold ÷ (sold + still in machines).
+    const capacity = setCapacity != null ? setCapacity : sold > 0 ? sold + inMachines : null;
     const price = r.price == null ? null : Number(r.price);
     const unitCost = r.unit_cost == null ? null : Number(r.unit_cost);
     return {
@@ -30,10 +33,11 @@ function buildSellThroughRows(rows) {
       productName: r.product_name,
       weekly,
       sold,
-      capacity,
+      capacity: setCapacity,
+      basis: setCapacity != null ? 'capacity' : capacity != null ? 'stock' : null,
       sellThrough: capacity ? Math.round((sold / capacity) * 1000) / 1000 : null,
       color: sellThroughColor(sold, capacity),
-      inMachines: Number(r.in_machines) || 0,
+      inMachines,
       inWarehouse: Number(r.in_warehouse) || 0,
       price,
       unitCost,
@@ -97,7 +101,7 @@ router.get('/sell-through', async (req, res) => {
         bands: { greenMin: RULES.sellThrough.greenMin, yellowMin: RULES.sellThrough.yellowMin },
         summary: {
           green: count('green'), yellow: count('yellow'), red: count('red'),
-          noCapacity: rows.filter((r) => r.capacity == null).length,
+          noCapacity: rows.filter((r) => r.color == null).length,
         },
         rows,
       },

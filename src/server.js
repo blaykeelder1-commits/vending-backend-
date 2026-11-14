@@ -100,7 +100,15 @@ cron.schedule('0 * * * *', async () => {
       }
     }
 
-    // Recalculate Top 50 product rankings
+    // Selling/slow from counts (35-day window rolls forward), then rankings
+    try {
+      const changed = await require('./services/performanceService').recomputePerformance(null);
+      logger.info('Cron: Performance recomputed from counts', { changed });
+    } catch (error) {
+      logger.error('Cron: Performance recompute error', { error: error.message });
+    }
+
+    // Recalculate Best Sellers rankings
     try {
       const rankingResult = await rankingService.recalculateAllRankings();
       logger.info('Cron: Rankings recalculated', { productsRanked: rankingResult.productsRanked });

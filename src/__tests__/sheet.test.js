@@ -16,10 +16,22 @@ describe('buildSellThroughRows', () => {
     expect(r.color).toBe('green'); // 21/40 = 0.525, Kar's row in the sheet
     expect(r.marginEach).toBe(1.48);
   });
-  it('no capacity → null colour instead of #DIV/0!', () => {
-    const [r] = buildSellThroughRows([row({ full_capacity: null })]);
+  it('no capacity and nothing counted → null colour instead of #DIV/0!', () => {
+    const [r] = buildSellThroughRows([row({ full_capacity: null, w0: 0, w1: 0, w2: 0, w3: 0, w4: 0 })]);
     expect(r.color).toBeNull();
     expect(r.sellThrough).toBeNull();
+    expect(r.basis).toBeNull();
+  });
+  it('no capacity but sales counted → sold ÷ (sold + still in machines)', () => {
+    const [r] = buildSellThroughRows([row({ full_capacity: null, in_machines: 10 })]);
+    expect(r.basis).toBe('stock');
+    expect(r.sellThrough).toBe(0.677); // 21 / (21 + 10)
+    expect(r.color).toBe('green');
+    expect(r.capacity).toBeNull(); // the editable "holds" field stays empty
+  });
+  it('slow seller with no capacity → red', () => {
+    const [r] = buildSellThroughRows([row({ full_capacity: null, w0: 1, w1: 0, w2: 0, w3: 0, w4: 0, in_machines: 20 })]);
+    expect(r.color).toBe('red'); // 1 / 21 ≈ 0.05
   });
   it('missing cost → null margin', () => {
     const [r] = buildSellThroughRows([row({ unit_cost: null })]);
