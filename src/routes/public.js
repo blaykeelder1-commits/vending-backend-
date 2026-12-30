@@ -22,17 +22,6 @@ const leadCaptureLimiter = rateLimit({
   store: createRateLimitStore(leadCaptureWindowMs),
 });
 
-// Embed poll: 30 requests/min per IP
-const embedPollWindowMs = 60 * 1000;
-const embedPollLimiter = rateLimit({
-  windowMs: embedPollWindowMs,
-  max: 30,
-  message: { success: false, message: 'Too many requests, please try again later.' },
-  standardHeaders: true,
-  legacyHeaders: false,
-  store: createRateLimitStore(embedPollWindowMs),
-});
-
 // ========================================
 // BLOG ROUTES
 // ========================================
@@ -236,86 +225,6 @@ router.post('/leads/capture', leadCaptureLimiter, async (req, res) => {
     res.status(500).json({
       success: false,
       message: 'Error processing your request',
-    });
-  }
-});
-
-// ========================================
-// EMBED POLL (lightweight, for external widgets)
-// ========================================
-
-/**
- * GET /api/public/embed/poll/:machineId
- * Get active poll for a machine (lightweight, no auth)
- */
-router.get('/embed/poll/:machineId', embedPollLimiter, async (req, res) => {
-  try {
-    const { machineId } = req.params;
-    const machineIdNum = parseInt(machineId, 10);
-
-    if (isNaN(machineIdNum)) {
-      return res.status(400).json({
-        success: false,
-        message: 'Invalid machine ID',
-      });
-    }
-
-    // Verify machine exists and is active
-    const machineResult = await query(
-      `SELECT id, machine_name FROM vending_machines WHERE id = $1 AND is_active = true`,
-      [machineIdNum]
-    );
-
-    if (machineResult.rows.length === 0) {
-      return res.status(404).json({
-        success: false,
-        message: 'Machine not found or inactive',
-      });
-    }
-
-    // Get active poll with products
-    const pollResult = await query(
-      `SELECT p.id, p.poll_question as question, p.created_at,
-              json_agg(json_build_object(
-                'id', po.id,
-                'productName', pr.product_name,
-                'imageUrl', pr.image_url
-              ) ORDER BY po.display_order) as options
-       FROM polls p
-       JOIN poll_options po ON p.id = po.poll_id
-       JOIN products pr ON po.product_id = pr.id
-       WHERE p.machine_id = $1 AND p.is_active = true
-       GROUP BY p.id, p.poll_question, p.created_at
-       ORDER BY p.created_at DESC
-       LIMIT 1`,
-      [machineIdNum]
-    );
-
-    if (pollResult.rows.length === 0) {
-      return res.json({
-        success: true,
-        data: { poll: null },
-      });
-    }
-
-    const poll = pollResult.rows[0];
-
-    res.json({
-      success: true,
-      data: {
-        poll: {
-          id: poll.id,
-          question: poll.question,
-          options: poll.options,
-          machineName: machineResult.rows[0].machine_name,
-        },
-      },
-    });
-  } catch (error) {
-    logger.error('Error fetching embed poll', { error: error.message });
-    res.status(500).json({
-      success: false,
-      message: 'Error fetching poll',
     });
   }
 });
